@@ -1,5 +1,5 @@
 ﻿# 開いている Excel / Word から文字列を検索する（セル・本文・図形内の文字）
-# 結果は一覧表示し、リンク付きの表として新しい Excel ファイルにも保存する
+# 結果は一覧表示し、表として新しい Excel ファイルにも保存する
 # 検索した文書の変更・保存は行わない
 # 保存時の文字コードは「UTF-8（BOM付き）」にすること（BOMなしだと文字化けする）
 param(
@@ -17,20 +17,61 @@ $MSO_TEXT_TYPES = @(1, 2, 5, 17)   # オートシェイプ, 吹き出し, フリ
 # このツールが出力したファイルの名前（次回以降の検索対象から除外する）
 $RESULT_NAME_PATTERN = '^検索結果_.*_\d{8}_\d{6}\.xlsx$'
 
-function Test-Match([string]$Text, [string]$Key) {
-    return $Text.IndexOf($Key, [StringComparison]::OrdinalIgnoreCase) -ge 0
+# 全角・半角の文字だけを NFKC で正規化する（㈱ や ① など、幅の違いではない文字は変えない）
+$WIDTH_PATTERN = New-Object Text.RegularExpressions.Regex '[\u3000\uFF01-\uFFEE]+'
+$WIDTH_EVALUATOR = [Text.RegularExpressions.MatchEvaluator] {
+    param($m) $m.Value.Normalize([Text.NormalizationForm]::FormKC)
 }
 
+# 比較用の文字列にする: 改行を除き、全角・半角を揃える（大文字・小文字は比較時に無視する）
+# Word の表のセル区切り(\x07)は残すので、別のセルの文字とはつながらない
+function ConvertTo-Folded([string]$Text) {
+    return $WIDTH_PATTERN.Replace(($Text -replace '[\r\n\x0B]', ''), $WIDTH_EVALUATOR)
+}
+
+$script:LastKey = $null
+$script:LastFoldedKey = $null
+$script:LastRoughKey = $null
+function Get-FoldedKey([string]$Key) {
+    if ($Key -cne $script:LastKey) {
+        $script:LastFoldedKey = ConvertTo-Folded $Key
+        $script:LastRoughKey = $script:LastFoldedKey
+        try { $script:LastRoughKey = $script:LastFoldedKey.Normalize([Text.NormalizationForm]::FormKC) } catch { }
+        $script:LastKey = $Key
+    }
+    return $script:LastFoldedKey
+}
+
+function Test-Match([string]$Text, [string]$Key) {
+    if ($Key -cne $script:LastKey) { [void](Get-FoldedKey $Key) }
+    # 文字列全体の正規化は速いので、これで明らかな不一致を除いてから厳密に比べる
+    try {
+        $rough = $Text.Replace("`r", '').Replace("`n", '').Replace("`v", '').Normalize([Text.NormalizationForm]::FormKC)
+        if ($rough.IndexOf($script:LastRoughKey, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    } catch { }   # 不正な文字（壊れたサロゲートペアなど）を含むと正規化できない。厳密な比較だけを行う
+    return (ConvertTo-Folded $Text).IndexOf($script:LastFoldedKey, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+# 比較用文字列での長さが $Length 以上になる、元の文字列の最短の長さを求める（二分探索）
+function Get-RawLength([string]$Text, [int]$Length) {
+    $lo = 0; $hi = $Text.Length
+    while ($lo -lt $hi) {
+        $mid = [int][Math]::Floor(($lo + $hi) / 2)
+        if ((ConvertTo-Folded $Text.Substring(0, $mid)).Length -ge $Length) { $hi = $mid } else { $lo = $mid + 1 }
+    }
+    return $lo
+}
+
+# 一致箇所の前後を、元の文字のまま切り出す
 function Get-Snippet([string]$Text, [string]$Key) {
-    $t = ($Text -replace '[\x00-\x1F]+', ' ').Trim()
-    $k = $Key.Trim()
-    $i = $t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase)
+    $k = Get-FoldedKey $Key
+    $i = (ConvertTo-Folded $Text).IndexOf($k, [StringComparison]::OrdinalIgnoreCase)
     if ($i -lt 0) { $i = 0 }
-    $from = [Math]::Max(0, $i - 20)
-    $to   = [Math]::Min($t.Length, $i + $k.Length + 20)
-    $s = $t.Substring($from, $to - $from)
+    $from = [Math]::Max(0, (Get-RawLength $Text ($i + 1)) - 1 - 20)
+    $to   = [Math]::Min($Text.Length, (Get-RawLength $Text ($i + $k.Length)) + 20)
+    $s = ($Text.Substring($from, $to - $from) -replace '[\x00-\x1F]+', ' ').Trim()
     if ($from -gt 0) { $s = '…' + $s }
-    if ($to -lt $t.Length) { $s += '…' }
+    if ($Text.Substring($to) -match '[^\x00-\x20]') { $s += '…' }
     return $s
 }
 
@@ -157,34 +198,87 @@ function Search-Excel($App, [string]$Key) {
 }
 
 # ---------- Word ----------
-function Search-WordStory($Doc, $Story, [string]$Kind, [string]$Key) {
-    $rng = $Story.Duplicate
-    $find = $rng.Find
-    $find.ClearFormatting()
-    $find.Text = $Key.Replace('^', '^^')   # ^ は Word の特殊文字なのでエスケープ
-    $find.Forward = $true
-    $find.Wrap = 0                         # wdFindStop
-    $find.Format = $false
-    $find.MatchCase = $false
-    $find.MatchWholeWord = $false
-    $find.MatchWildcards = $false
-    try { $find.MatchFuzzy = $false } catch { }   # あいまい検索(日)
-    try { $find.MatchByte = $true } catch { }     # 全角と半角を区別（Excel側と揃える）
+# 段落の範囲内で該当する語の位置を探す。特定できなければ段落の範囲をそのまま返す
+function Find-WordRange($Range, [string]$Key) {
+    try {
+        $rng = $Range.Duplicate
+        $find = $rng.Find
+        $find.ClearFormatting()
+        $find.Text = $Key.Replace('^', '^^')   # ^ は Word の特殊文字なのでエスケープ
+        $find.Forward = $true
+        $find.Wrap = 0                         # wdFindStop
+        $find.Format = $false
+        $find.MatchCase = $false
+        $find.MatchWholeWord = $false
+        $find.MatchWildcards = $false
+        try { $find.MatchFuzzy = $false } catch { }
+        try { $find.MatchByte = $false } catch { }
+        if ($find.Execute() -and $rng.Start -ge $Range.Start -and $rng.End -le $Range.End) {
+            Write-Output -NoEnumerate $rng
+            return
+        }
+    } catch { }
+    Write-Output -NoEnumerate $Range
+}
 
-    $last = -1
-    while ($find.Execute()) {
-        if ($rng.Start -le $last) { break }       # 同じ場所を繰り返す場合の無限ループ防止
-        $last = $rng.Start
+function Search-WordStory($Doc, $Story, [string]$Kind, [string]$Key) {
+    # 先に全体で調べ、該当がなければ段落ごとの処理を省く
+    if (-not (Test-Match ([string]$Story.Text) $Key)) { return }
+
+    # 段落の文字をつなげ、比較用文字列の何文字目からがどの段落かを記録する
+    $paras  = New-Object System.Collections.Generic.List[object]
+    $texts  = New-Object System.Collections.Generic.List[string]
+    $ends   = New-Object System.Collections.Generic.List[int]
+    $raw    = New-Object System.Text.StringBuilder
+    $length = 0
+    $prev   = ''
+    foreach ($para in $Story.Paragraphs) {
+        $range = $para.Range
+        $text = [string]$range.Text
+        $plain = $text -replace '[\r\n\x0B]', ''
+        if ($plain) {
+            # 直前の文字とつなげて数える（ｶ と ﾞ が段落で分かれていても位置がずれないように）
+            $length += (ConvertTo-Folded ($prev + $plain)).Length - (ConvertTo-Folded $prev).Length
+            $prev = $plain.Substring($plain.Length - 1)
+        }
+        $paras.Add($range); $texts.Add($text); $ends.Add($length)
+        [void]$raw.Append($text)
+    }
+
+    $folded = ConvertTo-Folded $raw.ToString()
+    $k = Get-FoldedKey $Key
+    $spans = New-Object System.Collections.Generic.List[object]
+    $first = 0
+    $pos = $folded.IndexOf($k, [StringComparison]::OrdinalIgnoreCase)
+    while ($pos -ge 0) {
+        while ($ends[$first] -le $pos) { $first++ }
+        $last = $first
+        while ($ends[$last] -lt $pos + $k.Length) { $last++ }
+        if ($spans.Count -gt 0 -and $spans[$spans.Count - 1].Last -ge $first) {
+            # 同じ段落を含む一致は1件にまとめる
+            if ($last -gt $spans[$spans.Count - 1].Last) { $spans[$spans.Count - 1].Last = $last }
+        } else {
+            $spans.Add([pscustomobject]@{ First = $first; Last = $last })
+        }
+        $pos = $folded.IndexOf($k, $pos + 1, [StringComparison]::OrdinalIgnoreCase)
+    }
+
+    foreach ($span in $spans) {
+        $range = $paras[$span.First].Duplicate
+        if ($span.Last -gt $span.First) {
+            $range.End = $paras[$span.Last].End
+        } else {
+            $range = Find-WordRange $range $Key
+        }
+        $text = -join $texts.GetRange($span.First, $span.Last - $span.First + 1)
         $page = ''
-        try { $page = "$($rng.Information(3))ページ" } catch { }   # wdActiveEndPageNumber
-        $context = [string]$rng.Paragraphs.Item(1).Range.Text
+        try { $page = "$($range.Information(3))ページ" } catch { }   # wdActiveEndPageNumber
         [pscustomobject]@{
             App = 'Word'; File = $Doc.Name; Kind = $Kind; Place = $page
-            Text = Get-Snippet $context $Key; FullText = $context
+            Text = Get-Snippet $text $Key; FullText = $text
             Folder = $Doc.Path; FullName = $Doc.FullName
-            Sheet = $null; Row = 0; Col = 0; Target = $rng.Duplicate; Doc = $Doc
+            Sheet = $null; Row = 0; Col = 0; Target = $range; Doc = $Doc
         }
-        $rng.Collapse(0)                          # wdCollapseEnd
     }
 }
 
@@ -239,12 +333,12 @@ function Export-Hits($Hits, [string]$Key, $App) {
 
     $count = $Hits.Count
     $data = New-Object 'object[,]' ($count + 1), 5
-    $headers = 'No.', 'ファイル', '種別', '場所（リンク）', '該当内容'
+    $headers = 'No.', 'ファイル', '種別', '場所', '該当内容'
     for ($c = 0; $c -lt 5; $c++) { $data[0, $c] = $headers[$c] }
     for ($i = 0; $i -lt $count; $i++) {
         $h = $Hits[$i]
         $place = $h.Place
-        if (-not $place) { $place = 'ファイルを開く' }
+        if (-not $place) { $place = '-' }
         $data[($i + 1), 0] = $i + 1
         $data[($i + 1), 1] = ConvertTo-CellText $h.File
         $data[($i + 1), 2] = $h.Kind
@@ -260,11 +354,9 @@ function Export-Hits($Hits, [string]$Key, $App) {
     $noLink = 0
     for ($i = 0; $i -lt $count; $i++) {
         $h = $Hits[$i]
-        if (-not $h.Folder) { $noLink++; continue }    # 未保存の文書には場所がない
-        $sub = $missing
-        if ($h.App -eq 'Excel') {
-            $sub = "'" + $h.Sheet.Name.Replace("'", "''") + "'!" + (ConvertTo-Address $h.Row $h.Col)
-        }
+        if ($h.App -ne 'Excel') { continue }           # Word は該当箇所へ移動できないためリンクを付けない
+        if (-not $h.Folder) { $noLink++; continue }    # 未保存のブックには場所がない
+        $sub = "'" + $h.Sheet.Name.Replace("'", "''") + "'!" + (ConvertTo-Address $h.Row $h.Col)
         try {
             [void]$sheet.Hyperlinks.Add($sheet.Cells.Item($i + 2, 4), $h.FullName, $sub, $missing, $missing)
         } catch { $noLink++ }
@@ -276,7 +368,7 @@ function Export-Hits($Hits, [string]$Key, $App) {
     $range.VerticalAlignment = -4160                   # xlTop
 
     if ($noLink -gt 0) {
-        Write-Host "[注意] $noLink 件はリンクを付けられませんでした（未保存の文書など）。" -ForegroundColor Yellow
+        Write-Host "[注意] $noLink 件はリンクを付けられませんでした（未保存のブックなど）。" -ForegroundColor Yellow
     }
 
     # 保存先: 最初に見つかったファイルと同じ場所。保存できなければドキュメントフォルダ
