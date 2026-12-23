@@ -1,5 +1,6 @@
 ﻿# 開いている Excel / Word から文字列を検索する（セル・本文・図形内の文字）
-# 文書の変更・保存は行わない
+# 結果は一覧表示し、リンク付きの表として新しい Excel ファイルにも保存する
+# 検索した文書の変更・保存は行わない
 # 保存時の文字コードは「UTF-8（BOM付き）」にすること（BOMなしだと文字化けする）
 param(
     [string]$Keyword,
@@ -12,6 +13,9 @@ $script:Warnings = New-Object System.Collections.Generic.List[string]
 $MSO_COMMENT = 4
 $MSO_GROUP   = 6
 $MSO_TEXT_TYPES = @(1, 2, 5, 17)   # オートシェイプ, 吹き出し, フリーフォーム, テキストボックス
+
+# このツールが出力したファイルの名前（次回以降の検索対象から除外する）
+$RESULT_NAME_PATTERN = '^検索結果_.*_\d{8}_\d{6}\.xlsx$'
 
 function Test-Match([string]$Text, [string]$Key) {
     return $Text.IndexOf($Key, [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -89,7 +93,8 @@ function Search-ExcelCells($Book, $Sheet, [string]$Key) {
                 [pscustomobject]@{
                     App = 'Excel'; File = $Book.Name; Kind = 'セル'
                     Place = "$($Sheet.Name)!$(ConvertTo-Address ($r0 + $r - 1) ($c0 + $c - 1))"
-                    Text = Get-Snippet $text $Key
+                    Text = Get-Snippet $text $Key; FullText = $text
+                    Folder = $Book.Path; FullName = $Book.FullName
                     Sheet = $Sheet; Row = $r0 + $r - 1; Col = $c0 + $c - 1; Target = $null
                 }
             }
@@ -122,7 +127,8 @@ function Search-ExcelShape($Book, $Sheet, $Shape, $Anchor, [string]$Key) {
         [pscustomobject]@{
             App = 'Excel'; File = $Book.Name; Kind = '図形'
             Place = "$($Sheet.Name)!$(ConvertTo-Address $row $col) [$($Shape.Name)]"
-            Text = Get-Snippet $text $Key
+            Text = Get-Snippet $text $Key; FullText = $text
+            Folder = $Book.Path; FullName = $Book.FullName
             Sheet = $Sheet; Row = $row; Col = $col; Target = $Shape
         }
     }
@@ -131,6 +137,7 @@ function Search-ExcelShape($Book, $Sheet, $Shape, $Anchor, [string]$Key) {
 function Search-Excel($App, [string]$Key) {
     Add-ProtectedViewWarning $App 'Excel'
     foreach ($book in $App.Workbooks) {
+        if ($book.Name -match $RESULT_NAME_PATTERN) { continue }
         foreach ($sheet in $book.Worksheets) {
             Write-Progress -Activity '検索中' -Status "$($book.Name) / $($sheet.Name)"
             try {
@@ -173,7 +180,8 @@ function Search-WordStory($Doc, $Story, [string]$Kind, [string]$Key) {
         $context = [string]$rng.Paragraphs.Item(1).Range.Text
         [pscustomobject]@{
             App = 'Word'; File = $Doc.Name; Kind = $Kind; Place = $page
-            Text = Get-Snippet $context $Key
+            Text = Get-Snippet $context $Key; FullText = $context
+            Folder = $Doc.Path; FullName = $Doc.FullName
             Sheet = $null; Row = 0; Col = 0; Target = $rng.Duplicate; Doc = $Doc
         }
         $rng.Collapse(0)                          # wdCollapseEnd
@@ -198,6 +206,96 @@ function Search-Word($App, [string]$Key) {
             $script:Warnings.Add("検索に失敗: $($doc.Name): $($_.Exception.Message)")
         }
     }
+}
+
+# ---------- 結果の出力 ----------
+function ConvertTo-CellText([string]$Text) {
+    # 改行(段落・行区切り)は LF に揃え、それ以外の制御文字は除く
+    $t = ($Text -replace '\r\n|\r|\x0B', "`n") -replace '[\x00-\x08\x0C-\x1F]', ''
+    $t = $t.Trim()
+    if ($t.Length -gt 32000) { $t = $t.Substring(0, 32000) + '…(以下略)' }   # セルの上限は 32,767 文字
+    # 先頭の ' は「文字列として扱う」指定。= で始まる内容が数式になるのを防ぐ
+    return "'" + $t
+}
+
+function Get-ResultFileName([string]$Key) {
+    $safe = ($Key -replace '[\\/:*?"<>|\[\]\x00-\x1F]', '_').Trim()
+    if ($safe.Length -gt 30) { $safe = $safe.Substring(0, 30) }
+    return "検索結果_${safe}_$(Get-Date -Format 'yyyyMMdd_HHmmss').xlsx"
+}
+
+# 検索結果を新しいブックの表にまとめて保存する
+function Export-Hits($Hits, [string]$Key, $App) {
+    $missing = [Type]::Missing
+    if ($null -eq $App) {
+        # Word だけを検索したときは Excel を起動する
+        $App = New-Object -ComObject Excel.Application
+        $App.Visible = $true
+        $App.UserControl = $true
+    }
+    $book = $App.Workbooks.Add()
+    $sheet = $book.Worksheets.Item(1)
+    $sheet.Name = '検索結果'
+
+    $count = $Hits.Count
+    $data = New-Object 'object[,]' ($count + 1), 5
+    $headers = 'No.', 'ファイル', '種別', '場所（リンク）', '該当内容'
+    for ($c = 0; $c -lt 5; $c++) { $data[0, $c] = $headers[$c] }
+    for ($i = 0; $i -lt $count; $i++) {
+        $h = $Hits[$i]
+        $place = $h.Place
+        if (-not $place) { $place = 'ファイルを開く' }
+        $data[($i + 1), 0] = $i + 1
+        $data[($i + 1), 1] = ConvertTo-CellText $h.File
+        $data[($i + 1), 2] = $h.Kind
+        $data[($i + 1), 3] = ConvertTo-CellText $place
+        $data[($i + 1), 4] = ConvertTo-CellText $h.FullText
+    }
+    $range = $sheet.Range("A1:E$($count + 1)")
+    $range.Value2 = $data
+
+    # 1 = xlSrcRange, 1 = xlYes(見出しあり)
+    [void]$sheet.ListObjects.Add(1, $range, $missing, 1)
+
+    $noLink = 0
+    for ($i = 0; $i -lt $count; $i++) {
+        $h = $Hits[$i]
+        if (-not $h.Folder) { $noLink++; continue }    # 未保存の文書には場所がない
+        $sub = $missing
+        if ($h.App -eq 'Excel') {
+            $sub = "'" + $h.Sheet.Name.Replace("'", "''") + "'!" + (ConvertTo-Address $h.Row $h.Col)
+        }
+        try {
+            [void]$sheet.Hyperlinks.Add($sheet.Cells.Item($i + 2, 4), $h.FullName, $sub, $missing, $missing)
+        } catch { $noLink++ }
+    }
+
+    $widths = 6, 28, 8, 32, 80
+    for ($c = 0; $c -lt 5; $c++) { $sheet.Columns.Item($c + 1).ColumnWidth = $widths[$c] }
+    $range.WrapText = $true
+    $range.VerticalAlignment = -4160                   # xlTop
+
+    if ($noLink -gt 0) {
+        Write-Host "[注意] $noLink 件はリンクを付けられませんでした（未保存の文書など）。" -ForegroundColor Yellow
+    }
+
+    # 保存先: 最初に見つかったファイルと同じ場所。保存できなければドキュメントフォルダ
+    $name = Get-ResultFileName $Key
+    $folders = @(@($Hits | Where-Object { $_.Folder } | Select-Object -First 1 | ForEach-Object { $_.Folder }) +
+        [Environment]::GetFolderPath('MyDocuments'))
+    foreach ($folder in $folders) {
+        $sep = '\'
+        if ($folder -match '^https?://') { $sep = '/' }  # OneDrive 上のファイルは URL になることがある
+        $path = $folder.TrimEnd('\', '/') + $sep + $name
+        try {
+            [void]$book.SaveAs($path, 51)              # 51 = xlOpenXMLWorkbook(.xlsx)
+            Write-Host "結果を保存しました: $path" -ForegroundColor Green
+            return
+        } catch {
+            Write-Host "[注意] 保存できませんでした: $path ($($_.Exception.Message))" -ForegroundColor Yellow
+        }
+    }
+    Write-Host '結果のブックは未保存のまま開いています。手動で保存してください。' -ForegroundColor Yellow
 }
 
 # ---------- 移動 ----------
@@ -250,6 +348,14 @@ function Invoke-Main([string]$Key, [string]$Dir) {
         $h = $hits[$i]
         Write-Host ("{0,4}  {1}  {2}  {3}" -f ($i + 1), $h.File, $h.Kind, $h.Place) -ForegroundColor Cyan
         Write-Host "      $($h.Text)"
+    }
+
+    if ($hits.Count -gt 0) {
+        try {
+            Export-Hits $hits $Key $excel
+        } catch {
+            Write-Host "[注意] 結果の Excel 出力に失敗しました: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
     }
 
     while ($hits.Count -gt 0) {
